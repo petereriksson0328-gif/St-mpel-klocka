@@ -268,6 +268,13 @@ function allEntries(){
   }
   return out;
 }
+// Dold kontroll: löpnummer per telefon + upptäckt om telefonens klocka ställts bakåt.
+function regMeta(){
+  const now=Date.now(), last=Date.parse(store.get("senastReg","")||"")||0;
+  const seq=(store.get("seq",0)||0)+1; store.set("seq",seq); store.set("senastReg",new Date(Math.max(now,last)).toISOString());
+  return { seq, klockaBakat: last>0 && now < last-2*60000, enhet: enhetsId() };
+}
+function enhetsId(){ let id=store.get("enhet",""); if(!id){ id=uid(); store.set("enhet",id); } return id; }
 function logLine(typ, text){ return { [uid()]: { t:new Date().toISOString(), av:S.me, typ, text } }; }
 
 async function ensureDay(datum, platsId){
@@ -306,14 +313,14 @@ async function stamplaIn(){
     const [h,m]=f.tid.split(":").map(Number); tid=new Date(now); tid.setHours(h,m,0,0);
     if(tid>now) tid.setDate(tid.getDate()-1); // t.ex. kom 22:00, registreras 00:30
   }
-  const datum=dateKey(tid), grupp=uid();
+  const datum=dateKey(tid), grupp=uid(), meta=regMeta();
   try{
     const ref=await ensureDay(datum, S.platsId);
     const poster={};
     for(let i=0;i<antal;i++){
       const id=uid()+i;
       poster[id]={ id, grupp, foretagId:f.foretagId, foretagNamn:co.namn, personId:id, namn:"", id06:"",
-        in:tid.toISOString(), inReg:now.toISOString(), inAv:S.me, inManuell:!!f.annanTid, inOrsak:f.annanTid?f.orsak.trim():"",
+        in:tid.toISOString(), inReg:now.toISOString(), inSeq:meta.seq, inKlockaBakat:meta.klockaBakat, enhet:meta.enhet, inAv:S.me, inManuell:!!f.annanTid, inOrsak:f.annanTid?f.orsak.trim():"",
         ut:null, utReg:null, utAv:null, utManuell:false, utOrsak:"", utNotering:"", tidig:false, borttagen:false,
         logg: logLine("in", "Instämplad "+hm(tid.toISOString())+" i grupp om "+antal+(f.annanTid?" (manuell tid, registrerad "+hm(now.toISOString())+": "+f.orsak.trim()+")":"")) };
     }
@@ -326,13 +333,13 @@ async function stamplaIn(){
 
 async function stamplaUt(entries, opts){
   opts=opts||{};
-  const now=new Date(); const tid=opts.tid||now;
+  const now=new Date(); const tid=opts.tid||now; const meta=regMeta();
   const byDay={};
   for(const e of entries){
     let t=tid; if(t<=new Date(e.in)) t=fixNight(t,e.in);
     if(t>now){ toast("Ut-tiden blir före in-tiden ("+dShort(e.in)+" "+hm(e.in)+"). Kontrollera datum och tid."); return false; }
     const not=(opts.notering||"").trim();
-    (byDay[e._day]=byDay[e._day]||{})[e.id]={ ut:t.toISOString(), utReg:now.toISOString(), utAv:S.me, utManuell:!!opts.manuell, utOrsak:opts.orsak||"", utNotering:not, tidig:!!opts.tidig, ...(e._nyttNamn?{namn:e._nyttNamn}:{}),
+    (byDay[e._day]=byDay[e._day]||{})[e.id]={ ut:t.toISOString(), utReg:now.toISOString(), utSeq:meta.seq, utKlockaBakat:meta.klockaBakat, utAndrad:null, utAv:S.me, utManuell:!!opts.manuell, utOrsak:opts.orsak||"", utNotering:not, tidig:!!opts.tidig, ...(e._nyttNamn?{namn:e._nyttNamn}:{}),
       logg: logLine("ut","Utstämplad "+dShort(t.toISOString())+" "+hm(t.toISOString())+(opts.manuell?" (manuell tid, registrerad "+hm(now.toISOString())+": "+opts.orsak+")":"")+(not&&not!==opts.orsak?" · Notering: "+not:"")) };
   }
   try{
@@ -495,7 +502,7 @@ function adjustSheet(list){
         body.innerHTML='<div class="card"><label class="f">Vilken instämpling?<select class="i" id="adG">'+times.map(t=>'<option value="'+esc(t)+'">'+list.filter(e=>e.in===t).length+' st in '+hm(t)+'</option>').join("")+'</select></label>'+timeSheetFields("ai", dateKey(new Date(times[0])), hm(times[0]))+'<button class="btn primary" type="button" id="adOk">Spara in-tid</button></div>';
         body.querySelector("#adG").onchange=ev=>{ const t=ev.target.value; body.querySelector("#aiD").value=dateKey(new Date(t)); body.querySelector("#aiT").value=hm(t); };
         body.querySelector("#adOk").onclick=async ()=>{ const v=readTime(body,"ai"); if(!v) return; const t=body.querySelector("#adG").value; const iso=v.dt.toISOString();
-          const byDay={}; list.filter(e=>e.in===t).forEach(e=>(byDay[e._day]=byDay[e._day]||{})[e.id]={in:iso, inManuell:true, inOrsak:v.orsak, logg:logLine("ändring","In-tid ändrad "+hm(t)+" → "+hm(iso)+": "+v.orsak)});
+          const byDay={}; list.filter(e=>e.in===t).forEach(e=>(byDay[e._day]=byDay[e._day]||{})[e.id]={in:iso, inAndrad:new Date().toISOString(), inManuell:true, inOrsak:v.orsak, logg:logLine("ändring","In-tid ändrad "+hm(t)+" → "+hm(iso)+": "+v.orsak)});
           try{ for(const [d,p] of Object.entries(byDay)) await S.db.doc("dagar/"+d).update({poster:p}); closeSheet(); toast("In-tiden är ändrad och loggad."); }catch(e){ writeErr(e); } };
       }
     };
@@ -561,8 +568,8 @@ function editSheet(e){
           if(mode==="in" && e.ut && iso>e.ut){ toast("In-tid kan inte vara efter ut-tid."); return; }
           if(mode==="ut" && iso<=e.in){ const t2=fixNight(v.dt,e.in); if(t2>new Date()){ toast("Ut-tid kan inte vara före in-tid."); return; } v.dt=t2; }
           const iso2=v.dt.toISOString();
-          patch = mode==="in" ? { in:iso, inManuell:true, inOrsak:v.orsak, logg:logLine("ändring","In-tid ändrad "+hm(e.in)+" → "+hm(iso)+": "+v.orsak) }
-                              : { ut:iso2, utManuell:true, utOrsak:v.orsak, logg:logLine("ändring","Ut-tid ändrad "+hm(e.ut)+" → "+dShort(iso2)+" "+hm(iso2)+": "+v.orsak) };
+          patch = mode==="in" ? { in:iso, inAndrad:new Date().toISOString(), inManuell:true, inOrsak:v.orsak, logg:logLine("ändring","In-tid ändrad "+hm(e.in)+" → "+hm(iso)+": "+v.orsak) }
+                              : { ut:iso2, utAndrad:new Date().toISOString(), utManuell:true, utOrsak:v.orsak, logg:logLine("ändring","Ut-tid ändrad "+hm(e.ut)+" → "+dShort(iso2)+" "+hm(iso2)+": "+v.orsak) };
         }
         try{ await S.db.doc("dagar/"+e._day).update({poster:{[e.id]:patch}}); closeSheet(); toast("Ändringen är sparad och loggad."); }catch(err){ writeErr(err); }
       };
@@ -695,8 +702,27 @@ function drawReport(){
 }
 function anm(e){ const a=[]; if(e.inManuell) a.push('<span class="pill warn" title="'+esc(e.inOrsak)+'">manuell in</span>'); if(e.utManuell) a.push('<span class="pill warn" title="'+esc(e.utOrsak)+'">manuell ut</span>'); if(e.tidig) a.push('<span class="pill warn">gick tidigare</span>'); if(e.utNotering&&e.utNotering!==e.utOrsak) a.push('<span class="small">'+esc(e.utNotering)+'</span>'); else if(e.utManuell) a.push('<span class="small">'+esc(e.utOrsak)+'</span>'); return a.join(" "); }
 function anmTxt(e){ const a=[]; if(e.inManuell) a.push("Manuell in: "+e.inOrsak); if(e.utManuell) a.push("Manuell ut: "+e.utOrsak); if(e.tidig) a.push("Gick tidigare"); if(e.utNotering&&e.utNotering!==e.utOrsak) a.push("Notering: "+e.utNotering); if(!e.ut) a.push("Ej utstämplad"); return a.join(" | "); }
+function dtTxt(iso){ return iso? dateKey(new Date(iso))+" "+hm(iso) : ""; }
+function kontroll(e){
+  const logg=Object.values(e.logg||{});
+  const andr=logg.filter(l=>l.typ==="ändring").length, angr=logg.filter(l=>l.typ==="ångra").length;
+  const avIn = e.inReg? Math.round((new Date(e.inReg)-new Date(e.in))/60000) : 0;
+  const avUt = (e.ut&&e.utReg)? Math.round((new Date(e.utReg)-new Date(e.ut))/60000) : 0;
+  const f=[];
+  if(Math.abs(avIn)>15) f.push("In registrerad "+avIn+" min "+(avIn>0?"efter":"före")+" angiven tid");
+  if(Math.abs(avUt)>15) f.push("Ut registrerad "+avUt+" min "+(avUt>0?"efter":"före")+" angiven tid");
+  if(e.inAndrad) f.push("In-tid ändrad i efterhand "+dtTxt(e.inAndrad));
+  if(e.utAndrad) f.push("Ut-tid ändrad i efterhand "+dtTxt(e.utAndrad));
+  if(angr) f.push("Utstämpling ångrad "+angr+" ggr");
+  if(e.inKlockaBakat||e.utKlockaBakat) f.push("Telefonens klocka verkar ha ställts bakåt");
+  return {avIn, avUt, andr, angr, text: f.length? f.join(" | ") : "OK"};
+}
 function tableRows(){
-  return [["Passdatum","Plats","UE-företag","Namn","ID06","In","Ut","Timmar","Anmärkning","Registrerad av","Registrerad tid in"]].concat((S.rapport.rows||[]).map(e=>[e._datum,e._platsNamn||"",e.foretagNamn,e.namn,e.id06||"",dateKey(new Date(e.in))+" "+hm(e.in),e.ut?(dateKey(new Date(e.ut))+" "+hm(e.ut)):"",e.ut?fmtH(mins(e.in,e.ut)):"",anmTxt(e),S.names[e.inAv]||"",e.inReg?dateKey(new Date(e.inReg))+" "+hm(e.inReg):""]));
+  return [["Passdatum","Plats","UE-företag","Namn","ID06","In","Ut","Timmar","Anmärkning","Registrerad av",
+           "Kontroll","In faktiskt registrerad","Avvikelse in (min)","Ut faktiskt registrerad","Avvikelse ut (min)","Antal ändringar","Löpnr in","Löpnr ut","Enhet"]]
+  .concat((S.rapport.rows||[]).map(e=>{ const k=kontroll(e); return [
+    e._datum,e._platsNamn||"",e.foretagNamn,e.namn,e.id06||"",dtTxt(e.in),dtTxt(e.ut),e.ut?fmtH(mins(e.in,e.ut)):"",anmTxt(e),S.names[e.inAv]||e.inAv||"",
+    k.text,dtTxt(e.inReg),k.avIn,dtTxt(e.utReg),e.ut?k.avUt:"",k.andr,e.inSeq??"",e.utSeq??"",e.enhet||"" ]; }));
 }
 function buildCsv(){ return "\ufeff"+tableRows().map(r=>r.map(c=>{ c=String(c); return /[;"\n]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c; }).join(";")).join("\r\n"); }
 function reportName(){ const R=S.rapport; const pl=R.plats==="alla"?"alla-platser":slug((S.platser[R.plats]||{}).namn||R.plats); return "UE-narvaro_"+pl+"_"+R.from+"_"+R.to+"_"+slug(S.me||"arbetsledare")+".csv"; }
